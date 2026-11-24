@@ -6,9 +6,18 @@ Versions follow [semantic versioning](https://semver.org). Renaming or removing 
 
 ## 0.2.1 - Unreleased
 
+### Added
+
+- `nurx on --timeout` (`-t`) stops waiting for the hosts after a duration, and each host still running gets a `timed out` error.
+
 ### Fixed
 
 - With `nurx enable last`, your own `display_output` hook's changes to `$env` are kept again, as they are without nurx. That includes `$env.LAST_EXIT_CODE`, so a failure your hook catches still reaches the prompt and the `status` report.
+- `nurx on` no longer hangs on a closure such as `{|| pr }`, whose external reads stdin. The closure's input is null, so the external reads nothing and ends.
+- `nurx on` returns a row for every host. A host it can't reach gets an `error`, where it used to stop the whole command, and a name that isn't a label from `rex hosts` says so instead of printing Rex's connection log.
+- `nurx on` results keep their tabs, escape codes and carriage returns, and what the closure prints before it returns no longer turns its result into null.
+- Ctrl-C stops `nurx on` and kills its sessions. With more than one host, it could miss Ctrl-C and leave the sessions running.
+- A failed Rex API call reports Rex's own message, where it used to say only "External command had a non-zero exit code".
 
 ## 0.2.0 - 2026-11-18
 

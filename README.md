@@ -39,7 +39,7 @@ The flags are ordinary nushell flags, so `nurx panes --details` and `nurx panes 
 | `nurx status`       | Lists every status record in every pane, newest first. `--session` (`-s`) keeps one session.                                                                                                                                                                                                                    |
 | `nurx status send`  | Reports a state for this pane: `idle`, `working`, `done`, `blocked`, `error`, or `clear` to remove it. `--msg` and `--title` take text, `--progress` takes 0 to 100, `--kind` takes `permission`, `question` or `auth` for `blocked`, `--id` takes a record path such as `job/3`, and `--app` defaults to `nu`. |
 | `nurx events`       | Streams the server's events as records until you press Ctrl-C. `--session` (`-s`) adds that session's pane events, `--all` (`-a`) gives every event, and `--clients` keeps the client connect and disconnect events.                                                                                            |
-| `nurx on`           | Runs a closure in nu on a list of Rex hosts and returns one row per host. `--with` passes a value to the closure as its argument.                                                                                                                                                                               |
+| `nurx on`           | Runs a closure in nu on a list of Rex hosts and returns one row per host. `--with` passes a value to the closure as its argument, and `--timeout` (`-t`) stops waiting for the hosts after a duration.                                                                                                          |
 | `nurx last`         | Opens this pane's last displayed value in `explore`. `--full` (`-f`) covers the whole tab.                                                                                                                                                                                                                      |
 | `nurx layout allow` | Trusts the layout file in a folder, the current one if you don't name one.                                                                                                                                                                                                                                      |
 | `nurx layout open`  | Opens a folder's layout as a tab now, trusted or not.                                                                                                                                                                                                                                                           |
@@ -133,16 +133,21 @@ The Lua file exists because Rex only asks the apps from an action the server run
 ```nushell
 nurx on [local] {|a| 1..$a.n | each {|i| $i * 2 } } --with {n: 3}
 nurx on [build-box mac-mini] {|| sys host | get hostname }    # labels from `rex hosts`
+nurx on [windows] {|| ps | where name =~ nu } --timeout 30sec
 ```
 
-`nurx on` returns one row per host with `host`, `exit_code`, `result` and `error`. Host names come from `rex hosts`, and `local` means the server you're connected to. For each host, in parallel, it opens a hidden session, runs `nu -n -c` with the closure's source, reads the result off the pane's screen as nuon, and kills the session. Passing the result through screen text is a bit of a hack, but it needs nothing on the host except nu.
+`nurx on` returns one row per host with `host`, `exit_code`, `result` and `error`. Host names come from `rex hosts`, a server address works too, and `local` means the server you're connected to. For each host it opens a hidden session that runs `nu -n -c` with the closure's source, waits for nu to exit, reads the result off the pane's screen, and kills the session. Passing the result through screen text is a bit of a hack, but it needs nothing on the host except nu. The result crosses the screen as base64-encoded nuon, so tabs, escape codes and long lines arrive intact, and whatever the closure prints along the way stays out of it.
+
+The hosts run the closure at the same time. When rex can't reach a host, or its closure fails, or it's still running when `--timeout` runs out, its row has `error` set. The other hosts keep their rows. `--timeout` counts from the start, for all the hosts together. Ctrl-C stops the wait, gives each unfinished host an `interrupted` error, and kills the sessions.
 
 Some limits:
 
 - Only the closure's source travels. Variables it captured don't exist on the other host, so pass data with `--with`, which becomes the closure's argument.
-- The host needs `nu` on its login shell's PATH.
-- Rex's screen read stops at 960 KiB, so a large result fails. Have the closure write a file instead.
-- It has run against the local server, both as `local` and through `-S` with the server's address, but not against a second machine yet.
+- The host needs `nu` on its login shell's PATH. With `-n`, nu doesn't load the host's config, so the host's own commands and aliases don't exist there.
+- The closure's input is null, so an external that reads stdin, such as `pr` without a file, reads nothing and ends: `{|| pr }` returns `""`. Only the closure's first pipeline gets that input. A later one, as in `{|| 1; pr }`, waits for keys nobody types, until `--timeout` runs out or you press Ctrl-C.
+- The closure's source and `--with` travel on nu's command line. Windows caps that at about 32,000 characters, so a bigger `--with` gets "The filename or extension is too long" there. Send a file path instead.
+- Rex reads at most 1 MiB of screen, and base64 makes a result a third bigger, so a result over about 750 KiB of nuon fails with Rex's `too_large` error. Have the closure write a file instead.
+- It has run against a Windows host over ssh, and against the local server both as `local` and through `-S` with the server's address.
 
 ## Hooks
 

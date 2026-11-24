@@ -7,11 +7,11 @@ Most tests read Rex's state from the server in hidden sessions, which no Rex win
 - picking an item in the Rex app and getting it back in nu
 - the session picker's mark for a session with a finished command
 - whether an `error` record marks the tab
-- `nurx on` against a second machine. The first one will be a Windows host, where the screen text may have Windows line endings.
-- the tint over ssh
+- the tint over ssh, which needs nurx loaded in the remote nu
 
 The screenshots in the README come from the Rex app, and Ctrl-C closed both palettes. Nobody has picked an item through one yet.
 
 ## Known gaps
 
-- `nurx on` stops at the first host that fails, so the other hosts' results are lost. A name that `rex hosts` doesn't list goes to Rex as a network address, and the error you get is Rex's raw connection log.
+- In a `nurx on` closure, only the first pipeline's input is null. An external that reads stdin in a later pipeline waits for keys at the hidden terminal until `--timeout` runs out or you press Ctrl-C.
+- `nurx on` waits for its hosts one at a time. When nushell's `par-each` runs externals at once, it can hand the terminal to a process group that has already exited, and then Ctrl-C reaches nothing. `[0.1 0.3] | par-each {|d| ^sleep $d; ^sleep 30 }` hangs on Ctrl-C in about one run in four. The hosts still run their closures at the same time, so it costs little. Once nushell fixes the race, the waits can move back into `par-each`.

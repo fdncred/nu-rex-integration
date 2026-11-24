@@ -30,7 +30,9 @@ def "probe start" [
         | merge $vars
         | items {|k, v| $"($k)=($v)" }
     )
-    let code = $"use ($MODULE) ($import)\n($setup)"
+    # nu -n's right prompt is a clock, which `probe wait` would take for the end of the prompt
+    # wherever the left prompt is short enough to leave room for it.
+    let code = $"$env.PROMPT_COMMAND_RIGHT = ''\nuse ($MODULE) ($import)\n($setup)"
     let argv = [/usr/bin/env -u AWS_PROFILE ...$env_args $nu.current-exe -n --no-history -e $code]
     let r = (^rex new $LABEL --json --shell none -- ...$argv | from json)
     let p = {s: $r.session_id, b: $r.initial_windows.0.block_ids.0}
@@ -339,7 +341,7 @@ def "test status" [] {
 
 def "test status in a nested nu" [] {
     let p = (probe start 'nurx enable status')
-    probe run $p $"^$nu.current-exe -n --no-history -e 'use ($MODULE) *; nurx enable status'"
+    probe run $p $"^$nu.current-exe -n --no-history -e '$env.PROMPT_COMMAND_RIGHT = \"\"; use ($MODULE) *; nurx enable status'"
     probe run $p ''
     probe run $p '^false'
     assert not (probe screen $p | str contains 'Error:') "the inner nu's hooks failed"
@@ -429,16 +431,63 @@ def "test panes status events" [] {
     assert equal [$event.session_id $event.block_id] [$p.s $p.b]
 }
 
+# The hosts the nurx on tests run on: this server, and the comma-separated host labels in
+# NURX_TEST_HOSTS, such as `windows`.
+def "on hosts" []: nothing -> list<string> {
+    ["local" ...($env.NURX_TEST_HOSTS? | default "" | split row "," | str trim | where $it != "")]
+}
+
+def "assert no sessions left" [hosts: list<string>]: nothing -> nothing {
+    for host in $hosts {
+        let server = if $host == "local" { [] } else { [-S $host] }
+        let left = (^rex ...$server ls --json | from json | get sessions | where label == nurx-on)
+        assert equal $left [] $"nurx on kills its sessions on ($host)"
+    }
+}
+
 def "test nurx on" [] {
-    let got = (nurx on [local] {|| 1 + 1 })
-    assert equal [$got.0.exit_code $got.0.result] [0 2]
-    let doubled = (nurx on [local] {|a| 1..$a.n | each {|i| $i * 2 } } --with {n: 3})
-    assert equal $doubled.0.result [2 4 6]
-    let failed = (nurx on [local] {|| error make {msg: 'remote boom'} })
-    assert equal $failed.0.exit_code 1
-    assert str contains $failed.0.error 'remote boom'
-    let left = (^rex ls --json | from json | get sessions | where label == nurx-on)
-    assert equal $left [] "nurx on kills its sessions"
+    let hosts = (on hosts)
+    let got = (nurx on $hosts {|| 1 + 1 })
+    assert equal ($got | select host exit_code result) ($hosts | each {|h| {host: $h, exit_code: 0, result: 2} })
+    let doubled = (nurx on $hosts {|a| 1..$a.n | each {|i| $i * 2 } } --with {n: 3})
+    assert equal ($doubled | get result | uniq) [[2 4 6]]
+    let failed = (nurx on $hosts {|| error make {msg: 'remote boom'} })
+    assert equal ($failed | get exit_code | uniq) [1]
+    assert ($failed | all {|r| $r.error | str contains 'remote boom' }) "each host reports the closure's error"
+    assert no sessions left $hosts
+}
+
+# The screen turns a tab into spaces and acts on escape codes, and the closure can print anything,
+# the end marker included, before it returns.
+def "test nurx on carries any text" [] {
+    let hosts = (on hosts)
+    let text = {tab: "a\tb", escape: "\e[31mred\e[0m", crlf: "a\r\nb", wide: "日本語 😀", quotes: "'\"` %PATH% $env:X", marker: "@@nurx-on-end@@"}
+    let got = (nurx on $hosts {|a| print $a.marker; print "noise"; $a } --with $text)
+    assert equal ($got | get result) ($hosts | each { $text })
+}
+
+# Without input, an external that reads stdin would wait for keys at the hidden terminal.
+def "test nurx on gives externals no input" [] {
+    let hosts = (on hosts)
+    let got = (nurx on $hosts {|| ^nu --stdin -n -c '$in | describe' } --timeout 30sec)
+    assert equal ($got | get result | str trim | uniq) [string] ($got | to nuon)
+    assert no sessions left $hosts
+}
+
+def "test nurx on timeout" [] {
+    let hosts = (on hosts)
+    let start = (date now)
+    let got = (nurx on $hosts {|| sleep 1min } --timeout 2sec)
+    assert (((date now) - $start) < 30sec) "the timeout covers every host at once"
+    assert equal ($got | get exit_code | uniq) [null]
+    assert ($got | all {|r| $r.error | str starts-with "timed out after 2sec" }) ($got | to nuon)
+    assert no sessions left $hosts
+}
+
+def "test nurx on reports an unreachable host" [] {
+    let got = (nurx on [nurx-no-such-host.invalid local] {|| 1 })
+    assert str contains $got.0.error "isn't a host label from `rex hosts`"
+    assert equal [$got.1.exit_code $got.1.result] [0 1] "the other hosts still run"
 }
 
 # Runner -----------------------------------------------------------------------------------------
@@ -467,6 +516,10 @@ def main [filter: string = ""] {
         [tint {|| test tint }]
         ["panes status events" {|| test panes status events }]
         ["nurx on" {|| test nurx on }]
+        ["nurx on carries any text" {|| test nurx on carries any text }]
+        ["nurx on gives externals no input" {|| test nurx on gives externals no input }]
+        ["nurx on timeout" {|| test nurx on timeout }]
+        ["nurx on reports an unreachable host" {|| test nurx on reports an unreachable host }]
     ]
     let results = ($tests | where ($it.name | str contains $filter) | each {|t|
         let start = (date now)

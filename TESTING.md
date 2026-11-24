@@ -3,7 +3,10 @@
 ```nushell
 nu test.nu           # every test
 nu test.nu layout    # tests whose name contains "layout"
+NURX_TEST_HOSTS=windows nu test.nu "nurx on"    # the nurx on tests on the windows host as well
 ```
+
+The `nurx on` tests run against the local server, and also against each comma-separated host label in `NURX_TEST_HOSTS`. Each host needs `nu` on its PATH.
 
 The tests need the `rex` CLI on your PATH and a running Rex server, and take about 30 seconds. Each test prints PASS or FAIL with its time, and the run exits with status 1 if any test failed.
 

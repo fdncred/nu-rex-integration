@@ -16,9 +16,12 @@ const FEATURES = [status last layout tint]
 
 # Rex API ----------------------------------------------------------------------------------------
 
-# Call a server method with a record of arguments. --server picks another Rex host.
+# Call a server method with a record of arguments. --server picks another Rex host. A failed call
+# raises rex's own message, such as a response over Rex's 1 MiB limit.
 def api [method: string, args: record = {}, --server: list<string> = []]: nothing -> any {
-    $args | to json -r | ^rex ...$server api call $method $in | from json
+    let call = ($args | to json -r | ^rex ...$server api call $method $in | complete)
+    if $call.exit_code != 0 { error make {msg: ($call.stderr | str trim | str replace -r '^Error: ' '')} }
+    $call.stdout | from json
 }
 
 # Call one of a terminal pane's methods, such as process, pwd, or program_status.
@@ -112,28 +115,101 @@ export def "nurx events" [
 
 # Closures on other hosts -----------------------------------------------------------------------
 
+# The lines around a `nurx on` result on the host's screen. The result is base64, which has no @.
+const ON_BEGIN = "@@nurx-on-begin@@"
+const ON_END = "@@nurx-on-end@@"
+
 # Run a closure in nu on each host's Rex server and collect the results.
 #
 # Each host gets a hidden session, which is killed afterwards. The closure's source travels as
-# text, so variables it captured don't exist on the other host; pass data with --with.
+# text, so variables it captured don't exist on the other host; pass data with --with. A host that
+# can't be reached, or runs past --timeout, gets a row with the error, and the others still run.
 export def "nurx on" [
-    hosts: list<string> # host labels from `rex hosts`, or "local" for this server
+    hosts: list<string> # host labels from `rex hosts`, server addresses, or "local" for this server
     code: closure
     --with: any # a value passed to the closure as its argument
+    --timeout (-t): duration # stop waiting for the hosts after this long
 ]: nothing -> table {
-    let call_code = if $with == null { $"do (view source $code)" } else { $"do (view source $code) ($with | to nuon)" }
-    let script = $"print '@@nurx-on-begin@@'; ($call_code) | to nuon | print; print '@@nurx-on-end@@'"
-    $hosts | par-each --keep-order {|host|
-        let server = if $host == "local" { [] } else { [-S $host] }
-        let session_id = (^rex ...$server new nurx-on --json | from json | get session_id)
-        let run = (^rex ...$server run -s $session_id --wait --keep-open --focus=false --json -- nu -n -c $script | complete)
-        let block_id = ($run.stdout | from json | get block_ids.0)
-        let text = (pane api $session_id $block_id format {format: text, unwrap: true} --server $server | get content)
-        ^rex ...$server kill $session_id
-        let body = ($text | lines | skip until {|l| $l == "@@nurx-on-begin@@" } | skip 1 | take until {|l| $l == "@@nurx-on-end@@" } | str join "\n")
-        let result = (try { $body | from nuon } catch { null })
-        {host: $host, exit_code: $run.exit_code, result: $result, error: (if $result == null and $run.exit_code != 0 { $text | str trim } else { null })}
+    let argument = if $with == null { "" } else { $" ($with | to nuon)" }
+    # The closure's input is null, so an external such as `pr` reads an empty stdin instead of
+    # waiting for keys at the hidden terminal. The result is printed only once it's complete, so
+    # whatever the closure prints along the way lands outside the marked lines. Base64 survives
+    # the screen, which turns tabs into spaces, acts on escape codes, and wraps long lines.
+    let script = $"let result = \(null | do (view source $code)($argument) | to nuon | encode base64\); print '($ON_BEGIN)' $result '($ON_END)'"
+    let deadline = if $timeout == null { null } else { (date now) + $timeout }
+    # Externals that par-each starts at once can leave the terminal to a process group that has
+    # already exited, and then Ctrl-C reaches nothing. So the waits, which Ctrl-C has to stop, run
+    # one at a time, and only the quick steps run in parallel. The hosts still run the closure at
+    # the same time, since every session starts before the first wait.
+    let runs = ($hosts | par-each --keep-order {|host| on start $host $script })
+    let waits = ($runs | reduce --fold [] {|run, waits|
+        # Once Ctrl-C stops one wait, the rest are skipped.
+        let interrupted = ($waits | any {|w| $w.error? == "interrupted" })
+        $waits | append (if $interrupted { {error: "interrupted"} } else { on wait $run $deadline $timeout })
+    })
+    $runs | zip $waits | par-each --keep-order {|pair| {host: $pair.0.host} | merge (on finish $pair.0 $pair.1) }
+}
+
+# Start SCRIPT in nu in a hidden session on HOST. A run that couldn't start has no session_id.
+def "on start" [host: string, script: string]: nothing -> record {
+    let server = if $host == "local" { [] } else { [-S $host] }
+    let created = (^rex ...$server new nurx-on --keep-open --json -- nu -n -c $script | complete)
+    if $created.exit_code != 0 {
+        return {host: $host, server: $server, session_id: null, block_id: null, error: (on unreachable $host $created.stderr)}
     }
+    let session = ($created.stdout | from json)
+    {host: $host, server: $server, session_id: $session.session_id, block_id: $session.initial_windows.0.block_ids.0, error: null}
+}
+
+# Wait until RUN's nu exits or DEADLINE passes. Returns its exit code, or why there's none.
+def "on wait" [run: record, deadline: any, timeout: any]: nothing -> record {
+    if $run.session_id == null { return {} }
+    # rex takes Go durations, which count nanoseconds as `ns`. --for doesn't count connecting, so
+    # a nu that already exited is still reported once the deadline has passed.
+    let limit = if $deadline == null { [] } else { [--for $"([($deadline - (date now)) 1ms] | math max | into int)ns"] }
+    let waited = (^rex ...$run.server wait -s $run.session_id $run.block_id ...$limit --json | complete)
+    # wait prints the exit as JSON, and nothing when it times out, is interrupted, or loses the server.
+    if ($waited.stdout | str trim) != "" { return {exit_code: ($waited.stdout | from json | get exit_code)} }
+    let why = ($waited.stderr | str trim | str replace -r '^Error: ' '')
+    {error: (if ($why | str starts-with "wait timed out") { $"timed out after ($timeout)" } else { $why })}
+}
+
+# RUN's exit code, result, and error, given how its wait ENDED. Its session is killed afterwards.
+def "on finish" [run: record, ended: record]: nothing -> record {
+    if $run.session_id == null { return {exit_code: null, result: null, error: $run.error} }
+    try {
+        on read $run $ended
+    } catch {|e|
+        {exit_code: null, result: null, error: $e.msg}
+    } finally {
+        ^rex ...$run.server kill $run.session_id | complete | ignore
+    }
+}
+
+# Read RUN's result off its screen.
+def "on read" [run: record, ended: record]: nothing -> record {
+    let text = (pane api $run.session_id $run.block_id format {format: text, unwrap: true} --server $run.server | get content)
+    let screen = ($text | str trim)
+    if $ended.error? != null {
+        return {exit_code: null, result: null, error: ([$ended.error $screen] | where $it != "" | str join "\n")}
+    }
+    let body = ($text | str replace -ar '\s+' '' | parse -r $"($ON_BEGIN)\(?<data>[A-Za-z0-9+/=]*\)($ON_END)" | last 1 | get -o 0.data)
+    if $body == null {
+        let why = if $screen == "" { $"nu exited with code ($ended.exit_code) before printing a result" } else { $screen }
+        return {exit_code: $ended.exit_code, result: null, error: $why}
+    }
+    {exit_code: $ended.exit_code, result: ($body | decode base64 | decode utf-8 | from nuon), error: null}
+}
+
+# Why rex couldn't open a session on HOST. A name that isn't a label from `rex hosts` is tried
+# as a server address, so rex's error lists every address it probed.
+def "on unreachable" [host: string, stderr: string]: nothing -> string {
+    if not ($stderr | str contains "connecting to Rex server") { return ($stderr | str trim | str replace -r '^Error: ' '') }
+    let labels = (try { ^rex hosts --json | from json | get hosts.host.label } catch { [] })
+    if $host in $labels {
+        return $"can't reach Rex host ($host): ($stderr | lines | first | str replace -r '^Error: ' '')"
+    }
+    $"($host) isn't a host label from `rex hosts` \(($labels | str join ', ')\), and no Rex server answers at it as an address"
 }
 
 # Picking from a value ----------------------------------------------------------------------------
