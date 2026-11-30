@@ -4,7 +4,7 @@ Each version of nurx has a section here, newest first. `nurx version` prints the
 
 Versions follow [semantic versioning](https://semver.org). Renaming or removing a command, flag, environment variable or file location breaks someone's `config.nu`, so it bumps the major version, or the minor version while nurx is at 0.x.
 
-## 0.3.0 - Unreleased
+## 0.3.0 - 2026-11-30
 
 ### Added
 
