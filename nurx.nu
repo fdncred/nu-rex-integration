@@ -9,10 +9,10 @@
 # them. The picker, `VALUE | nurx`, also needs nurx.lua loaded from Rex's init.lua.
 
 # This module's version. CHANGELOG.md has a section for each one, and test.nu checks they match.
-const VERSION = "0.2.1"
+const VERSION = "0.3.0"
 
 const TERMINAL = "com.superlogical.terminal"
-const FEATURES = [status last layout tint]
+const FEATURES = [status last layout tint session]
 
 # Rex API ----------------------------------------------------------------------------------------
 
@@ -589,6 +589,357 @@ def "tint apply" []: nothing -> nothing {
     if $bg == null { print -n "\e]111\e\\" } else { print -n $"\e]11;($bg)\e\\" }
 }
 
+# Session ----------------------------------------------------------------------------------------
+#
+# Rex keeps a pane's block ID when it brings the pane back after a restart, and starts a fresh
+# shell in it. The first nu in a pane saves what its commands changed to a file named after that
+# ID, and the next nu in the same pane restores it at its first prompt.
+
+# A variable whose value takes more memory than this isn't saved, so a big table doesn't slow
+# down every prompt. The file names the ones it left out.
+const SESSION_VALUE_LIMIT = 1mb
+
+# Environment variables a session doesn't save: the ones nu, Rex or nurx set in every shell or at
+# every prompt. Rex's OSC 7577 token is new each time Rex starts, and must not be written down.
+const SESSION_SKIP_ENV = [PWD OLDPWD config LAST_EXIT_CODE CMD_DURATION_MS FILE_PWD CURRENT_FILE SHLVL OSC7577_TOKEN]
+const SESSION_SKIP_PREFIXES = [NURX_ REX_ PROMPT_ TRANSIENT_PROMPT_]
+
+# A pane's file is rewritten at least this often, so its age shows whether the pane still exists.
+const SESSION_REFRESH = 1day
+
+# Session files this old belong to panes that are gone, and go to the trash.
+const SESSION_KEEP = 30day
+
+# The names nurx gives session files: the block's UUID, plus .failed.nu for one that didn't
+# parse, or .tmp while it's being written. Pruning deletes only these.
+const SESSION_NAMES = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.nu|\.failed\.nu|\.tmp)$'
+
+const SESSION_HEADER = "# This Rex pane's nushell session, saved by `nurx enable session`, which restores it after Rex
+# brings the pane back. nurx rewrites it whenever the session changes."
+
+def "session dir" []: nothing -> path {
+    $nu.data-dir | path join nurx sessions
+}
+
+# This pane's session file, named after its Rex block.
+def "session file" []: nothing -> path {
+    session dir | path join $"($env.REX_BLOCK | str replace 'block:' '').nu"
+}
+
+# Move the session files of panes that are gone to the trash: files nurx named, untouched for
+# SESSION_KEEP. A system without a trash keeps them.
+def "session prune" [dir: path]: nothing -> nothing {
+    ls $dir
+    | where {|f| $f.type == file and ($f.name | path basename) =~ $SESSION_NAMES and $f.modified < ((date now) - $SESSION_KEEP) }
+    | each {|f| try { rm --trash $f.name } }
+    | ignore
+}
+
+# Whether another nu in this pane already keeps its session, so this one was started from it.
+# NURX_SESSION_OWNER is a string, which nu passes on to the programs it starts, holding the
+# owner's process ID and block. One left over from a nu that has exited doesn't count.
+def "session nested" []: nothing -> bool {
+    let owner = ($env.NURX_SESSION_OWNER? | default "" | split row " ")
+    if ($owner | length) != 2 or $owner.1 != $env.REX_BLOCK or $owner.0 == ($nu.pid | into string) { return false }
+    if $nu.os-info.family != unix { return true }
+    (^kill -0 $owner.0 | complete | get exit_code) == 0
+}
+
+# Whether nu can parse FILE where the restore runs it. If not, it's renamed to <name>.failed.nu,
+# so it's still there to look at, and the next save doesn't overwrite it.
+def "session check" [file: path]: nothing -> bool {
+    if (try { nu-check $file } catch { false }) { return true }
+    let failed = ($file | str replace -r '\.nu$' '.failed.nu')
+    mv -f $file $failed
+    print -e $"nurx couldn't restore this pane's commands and variables, because ($failed) has errors"
+    false
+}
+
+# Commands that can change which commands are in scope without making new ones, which
+# engine-stats would show: they import or hide what already exists. Only a statement that starts
+# with one counts, so `open source.txt` doesn't.
+const SESSION_SCOPE_WORDS = '(?:^|[;({\n])\s*(?:use|hide|source|overlay)\b'
+
+# The folder and $env changes FILE holds. `session save` writes them as the file's last lines,
+# in this order: `load-env`, `hide-env`, then the `cd`.
+def "session saved env" [file: path]: nothing -> record {
+    let tail = (open --raw $file | lines | last 3 | reverse)
+    let cwd = ($tail | first 1 | parse -r '^if \((?<dir>".*") \| path exists\) \{ cd ' | get -o 0.dir)
+    let load = ($tail | skip 1 | where {|l| $l | str starts-with "load-env {" } | get -o 0)
+    let hide = ($tail | skip 1 | where {|l| $l | str starts-with "hide-env -i " } | get -o 0)
+    {
+        cwd: (if $cwd == null { null } else { $cwd | from nuon })
+        set: (if $load == null { {} } else { $load | str substring 9.. | from nuon })
+        hidden: (if $hide == null { [] } else { $"[($hide | str substring 12..)]" | from nuon })
+    }
+}
+
+# pre_prompt, after `session after`, at the first prompt: bring back the folder and $env, so the
+# prompt shows them. The commands and variables come back with the first command, in `session
+# restore`, after the hooks that load modules on the first command, so they can call those.
+def --env "session restore env" []: nothing -> nothing {
+    let file = $env.NURX_SESSION.restore_env
+    if $file == null { return }
+    $env.NURX_SESSION.restore_env = null
+    let saved = (try { session saved env $file } catch { null })
+    if $saved != null {
+        load-env $saved.set
+        if ($saved.hidden | is-not-empty) { hide-env -i ...$saved.hidden }
+        if $saved.cwd != null and ($saved.cwd | path exists) { cd $saved.cwd }
+        let changes = $env.NURX_SESSION.changes
+        $env.NURX_SESSION.changes = {
+            set: ($changes.set | reject -o ...$saved.hidden | merge $saved.set)
+            hidden: ($changes.hidden | where $it not-in ($saved.set | columns) | append $saved.hidden | uniq)
+        }
+    }
+    let date = (ls $file | get 0.modified | format date "%Y-%m-%d %H:%M")
+    print $"nurx restored this pane's folder and environment from ($date). Its commands and variables come back with your first command."
+}
+
+# $env without the variables a session doesn't save.
+def "session env" []: nothing -> record {
+    let skip = ($env | columns | where {|k| $k in $SESSION_SKIP_ENV or ($SESSION_SKIP_PREFIXES | any {|p| $k | str starts-with $p }) })
+    $env | reject ...$skip
+}
+
+# The custom commands and aliases in scope.
+def "session names" []: nothing -> list<any> {
+    [...(scope commands | where type == custom | select name decl_id) ...(scope aliases | select name decl_id)]
+}
+
+# The engine before a command runs. nu numbers commands and variables in the order it makes them,
+# so the ones at or past these counts are the command's. With NAMES it also lists the commands in
+# scope, for a command that imports or hides ones that already exist.
+def "session mark" [names: bool]: nothing -> record {
+    let stats = (scope engine-stats)
+    {decls: $stats.num_decls, vars: $stats.num_vars, names: (if $names { session names } else { null }), env: (session env)}
+}
+
+# Last pre_execution hook: mark the engine before the command, after the other hooks have run.
+# What they make, such as the modules a config loads on the first command, counts as setup.
+def --env "session before" []: nothing -> nothing {
+    let line = (commandline)
+    $env.NURX_SESSION.line = $line
+    $env.NURX_SESSION.mark = (session mark ($line =~ $SESSION_SCOPE_WORDS))
+}
+
+# First pre_prompt hook: add what the command made since the mark to the session. It runs before
+# your own pre_prompt hooks, so what they set at every prompt, such as a prompt cache, isn't
+# saved, and one of them failing doesn't lose the command. A variable is mut when the command
+# that made it declared it with `mut`, since nu doesn't say. SCOPE is `scope variables` as the
+# prompt sees it.
+def --env "session after" [scope: list<any>]: nothing -> nothing {
+    let state = $env.NURX_SESSION
+    let mark = $state.mark
+    if $mark == null { return }
+    let declared = ($state.line | parse -r '(?:^|[\s;({|])mut\s+(?<name>[A-Za-z_][\w-]*)' | get name)
+    let vars = ($scope | where {|v| $v.var_id >= $mark.vars and $v.var_id not-in $state.made.vars } | sort-by var_id)
+    let names = if (scope engine-stats).num_decls > $mark.decls or $mark.names != null {
+        let before = ($mark.names | default [] | each {|n| $"($n.decl_id) ($n.name)" })
+        let made = ($state.made.names | each {|n| $"($n.decl_id) ($n.name)" })
+        session names | where {|n|
+            let key = $"($n.decl_id) ($n.name)"
+            ($n.decl_id >= $mark.decls or ($mark.names != null and $key not-in $before)) and $key not-in $made
+        }
+    } else {
+        []
+    }
+    let now = (session env)
+    let set = ($now | items {|k, v| if $k in $mark.env and ($mark.env | get $k) == $v { null } else { {key: $k, value: $v} } } | compact)
+    let removed = ($mark.env | columns | where $it not-in $now)
+    $env.NURX_SESSION = ($state | merge {
+        mark: null
+        made: {names: ($state.made.names | append $names), vars: ($state.made.vars | append $vars.var_id)}
+        mutable: ($state.mutable | append ($vars | where {|v| ($v.name | str substring 1..) in $declared } | get var_id))
+        changes: {
+            set: ($set | reduce --fold ($state.changes.set | reject -o ...$removed) {|e, acc| $acc | upsert $e.key $e.value })
+            hidden: ($state.changes.hidden | where $it not-in $set.key | append $removed | uniq)
+        }
+        defs_dirty: ($state.defs_dirty or ($names | is-not-empty) or $state.line =~ $SESSION_SCOPE_WORDS)
+    })
+}
+
+# How a module file is named in a `use`: its path, or for the standard library, which has no
+# file on disk, its name, such as std/clip. Null for a module made at the prompt.
+def "session module path" [file: any]: nothing -> any {
+    if $file == null { return null }
+    if $file =~ '^std(-rfc)?(/.*)?/mod\.nu$' { return ($file | str replace -r '/mod\.nu$' '' | to nuon) }
+    if ($file | path type) == file { return ($file | to nuon) }
+    null
+}
+
+# `use` lines for the commands and aliases in IMPORTED, which came from modules. A name that
+# starts with its module's name came from `use FILE`, and the others from `use FILE [members]`.
+def "session imports" [imported: list<any>, members: list<any>]: nothing -> list<string> {
+    let rows = ($imported | each {|c| $members | where decl_id == $c.decl_id | first | insert name $c.name })
+    $rows | get module | uniq | each {|module|
+        let from = ($rows | where module == $module)
+        let path = (session module path $from.0.file)
+        if $path == null { return [$"# not saved: commands from module ($module), which has no file"] }
+        let whole = ($from | any {|r| $r.name | str starts-with $"($module) " })
+        let picked = ($from | where {|r| not ($r.name | str starts-with $"($module) ") } | get member)
+        [
+            ...(if $whole { [$"use ($path)"] } else { [] })
+            ...(if ($picked | is-empty) { [] } else { [$"use ($path) ($picked | to nuon --raw)"] })
+        ]
+    } | flatten
+}
+
+# The lines that bring back one command or alias made at the prompt. A command gets its
+# description as a comment, then its source, after an empty line: nu would take any comment
+# right above a `def` as its description.
+def "session definition" [c: record]: nothing -> list<string> {
+    if $c.expansion? != null { return [$"alias ($c.name | to nuon) = ($c.expansion)"] }
+    let source = (try { view source $c.name } catch { null })
+    if $source == null { return [$"# not saved: ($c.name), which has no source"] }
+    let help = ([$c.description $c.extra_description] | where $it != "" | str join "\n\n")
+    ["" ...($help | lines | each {|l| $"# ($l)" | str trim }) $source]
+}
+
+# The lines for the commands and aliases in MADE that are still in scope, oldest first: a `use`
+# for the ones imported from a module, and the source of the rest.
+def "session definitions" [made: list<any>]: nothing -> record {
+    let keys = ($made | each {|n| $"($n.decl_id) ($n.name)" })
+    let members = (scope modules | each {|m|
+        [...$m.commands ...$m.aliases] | each {|c| {decl_id: $c.decl_id, member: $c.name, module: $m.name, file: $m.file} }
+    } | flatten)
+    let commands = (scope commands | where type == custom | select name decl_id description extra_description)
+    let aliases = (scope aliases | select name decl_id expansion)
+    let ours = ([...$commands ...$aliases] | where {|c| $"($c.decl_id) ($c.name)" in $keys } | sort-by decl_id)
+    {
+        imports: (session imports ($ours | where decl_id in $members.decl_id) $members)
+        own: ($ours | where decl_id not-in $members.decl_id | each {|c| session definition $c } | flatten)
+    }
+}
+
+# One variable's line. The value is saved as nuon, which closures and plugin values can't be
+# written as, and one too big for SESSION_VALUE_LIMIT is left out.
+def "session variable" [v: record, mutable: bool]: nothing -> string {
+    let size = ($v.mem_size | into filesize)
+    if $size > $SESSION_VALUE_LIMIT { return $"# not saved: ($v.name), which takes ($size) of memory" }
+    let nuon = (try { $v.value | to nuon --raw } catch { null })
+    if $nuon == null { return $"# not saved: ($v.name), a ($v.value | describe)" }
+    let keyword = if $v.is_const { "const" } else if $mutable { "mut" } else { "let" }
+    $"($keyword) ($v.name | str substring 1..) = ($nuon)"
+}
+
+# load-env and hide-env lines for CHANGES, what the session's commands set and hid in $env.
+def "session env lines" [changes: record]: nothing -> list<string> {
+    let changed = ($changes.set | items {|k, v| {key: $k, value: $v, nuon: (try { $v | to nuon --raw } catch { null })} } | sort-by key)
+    let loads = ($changed | where nuon != null)
+    let hidden = ($changes.hidden | sort)
+    [
+        ...($changed | where nuon == null | each {|e| $"# not saved: $env.($e.key), a ($e.value | describe)" })
+        ...(if ($loads | is-empty) { [] } else { [$"load-env {($loads | each {|e| $"($e.key | to nuon): ($e.nuon)" } | str join ', ')}"] })
+        ...(if ($hidden | is-empty) { [] } else { [$"hide-env -i ($hidden | each { to nuon } | str join ' ')"] })
+    ]
+}
+
+# Write TEXT to FILE through a temporary file, so a save that's cut short leaves the old file.
+def "session write" [file: path, text: string]: nothing -> nothing {
+    mkdir ($file | path dirname)
+    let tmp = ($file | str replace -r '\.nu$' '.tmp')
+    $text | save -f $tmp
+    mv -f $tmp $file
+}
+
+# Last pre_prompt hook: write the session to this pane's file when it changed, once the saved
+# one is restored. Listing commands
+# takes milliseconds, so their lines are made again only when the session's commands may have
+# changed. SCOPE is `scope variables` as the prompt sees it, which also gives the variables'
+# current values.
+def --env "session save" [scope: list<any>]: nothing -> nothing {
+    let state = $env.NURX_SESSION
+    # Until the restore has run, the file holds more than this shell does.
+    if $state.restore != null { return }
+    let defs = if $state.defs_dirty { session definitions $state.made.names } else { $state.defs }
+    let vars = ($scope | where {|v| $v.var_id in $state.made.vars } | sort-by var_id | each {|v| session variable $v ($v.var_id in $state.mutable) })
+    let cwd = ($env.PWD | to nuon)
+    let body = ([...$defs.imports ...$vars ...$defs.own ...(session env lines $state.changes) $"if \(($cwd) | path exists\) { cd ($cwd) }"] | str join "\n")
+    let hash = ($body | hash md5)
+    let due = $hash != $state.hash or $state.saved_at == null or ((date now) - $state.saved_at) > $SESSION_REFRESH
+    # A save that fails, say on a full disk, is tried again at the next prompt without a message
+    # at every one.
+    let saved = $due and (try { session write $state.file $"($SESSION_HEADER)\n($body)\n"; true } catch { false })
+    $env.NURX_SESSION = ($state | merge {
+        defs: $defs
+        defs_dirty: false
+        hash: (if $saved { $hash } else { $state.hash })
+        saved_at: (if $saved { date now } else { $state.saved_at })
+    })
+}
+
+# This shell's session state, made the first time `nurx enable session` runs in it.
+def --env "session init" []: nothing -> nothing {
+    $env.NURX_SESSION_OWNER = $"($nu.pid) ($env.REX_BLOCK)"
+    let dir = (session dir)
+    if not ($dir | path exists) {
+        mkdir $dir
+        # The files hold environment variables, which can be secrets. chmod is an external
+        # command, which takes a couple of milliseconds, so it runs only when the folder is new.
+        if $nu.os-info.family == unix { ^chmod 700 $dir }
+    }
+    session prune $dir
+    let file = (session file)
+    let line = (commandline)
+    let restore = if ($file | path exists) { $file } else { null }
+    $env.NURX_SESSION = {
+        file: $file
+        restore: $restore
+        restore_env: $restore
+        line: $line
+        # Turned on from a hook before the first command, as in a config that loads its modules
+        # on the first command, that command is part of the session.
+        mark: (if $line == "" { null } else { session mark false })
+        made: {names: [], vars: []}
+        mutable: []
+        changes: {set: {}, hidden: []}
+        defs: {imports: [], own: []}
+        defs_dirty: false
+        hash: null
+        saved_at: null
+        after: {|scope| session after $scope }
+        save: {|scope| session save $scope }
+    }
+}
+
+# Keep this pane's session: restore the saved one, if there is one, its folder and $env at the
+# first prompt and the rest with the first command, then save it whenever it changes. A nu started from this one leaves the pane's file alone. Running it
+# again, as after sourcing config.nu, puts the hooks back and keeps the session.
+def --env "enable session" []: nothing -> nothing {
+    if not $nu.is-interactive or ($env.REX_BLOCK? | is-empty) or (session nested) { return }
+    if ($env.NURX_SESSION? | describe) !~ '^record' { session init }
+    $env.config.hooks.pre_execution = (hooks with $env.config.hooks.pre_execution? session {|| session before })
+    let restore = $env.NURX_SESSION.restore
+    if $restore != null {
+        # Restoring defines commands, so it's code in a string, which defines them in the shell's
+        # own scope. It runs on the first command, after `session before` has marked the engine,
+        # so what the file makes counts as that command's. The condition runs before nu parses
+        # the code, after the hooks that load modules on the first command, so it checks the
+        # file in the scope the code will see. It turns the restore off, so a file that fails is
+        # tried only once.
+        let once = {||
+            if $env.NURX_SESSION.restore == null { return false }
+            $env.NURX_SESSION.restore = null
+            if not (session check $restore) { return false }
+            $env.NURX_SESSION.line = $"($env.NURX_SESSION.line)\n(open --raw $restore)"
+            if $env.NURX_SESSION.mark == null {
+                $env.NURX_SESSION.mark = (session mark true)
+            } else if $env.NURX_SESSION.mark.names == null {
+                $env.NURX_SESSION.mark.names = (session names)
+            }
+            true
+        }
+        let hook = {condition: $once, code: $"source ($restore | to nuon)"}
+        $env.config.hooks.pre_execution = (hooks with $env.config.hooks.pre_execution? "session restore" $hook)
+        $env.config.hooks.pre_prompt = (hooks with --first $env.config.hooks.pre_prompt? "session restore env" {|| session restore env })
+    }
+    # Inside a command, `scope variables` also lists that command's own variables, so these hooks
+    # are strings, which run at the prompt's level, and hand the list over.
+    $env.config.hooks.pre_prompt = (hooks with --first $env.config.hooks.pre_prompt? "session after" {code: "do --env $env.NURX_SESSION.after (scope variables)"})
+    $env.config.hooks.pre_prompt = (hooks with $env.config.hooks.pre_prompt? session {code: "do --env $env.NURX_SESSION.save (scope variables)"})
+}
+
 # Version ------------------------------------------------------------------------------------------
 
 # This module's version, with the versions of nushell and the Rex server, for bug reports.
@@ -606,13 +957,13 @@ export def "nurx version" []: nothing -> record {
 
 def features [] { $FEATURES }
 
-# HOOKS with CODE appended, tagged with FEATURE. An earlier hook with the same tag is removed
+# HOOKS with HOOK appended, or put first with --first, tagged with FEATURE. HOOK is a closure, or
+# a record with `code` and an optional `condition`. An earlier hook with the same tag is removed
 # first, so enabling a feature twice doesn't run it twice. Your own hooks are kept.
-def "hooks with" [hooks: any, feature: string, code: closure]: nothing -> list<any> {
-    $hooks
-    | default []
-    | where {|hook| ($hook | describe) !~ '^record' or $hook.nurx? != $feature }
-    | append {code: $code, nurx: $feature}
+def "hooks with" [hooks: any, feature: string, hook: any, --first]: nothing -> list<any> {
+    let tagged = if ($hook | describe) =~ '^record' { $hook | insert nurx $feature } else { {code: $hook, nurx: $feature} }
+    let rest = ($hooks | default [] | where {|h| ($h | describe) !~ '^record' or $h.nurx? != $feature })
+    if $first { $rest | prepend $tagged } else { $rest | append $tagged }
 }
 
 # Turn on the hooks for the features you name.
@@ -624,6 +975,8 @@ def "hooks with" [hooks: any, feature: string, code: closure]: nothing -> list<a
 # last     save each displayed value for `nurx last`
 # layout   open a trusted .nurx/layout.nuon tab when you cd into its folder
 # tint     tint the pane's background while a rule in $env.NURX_TINT_RULES matches
+# session  save the pane's folder, environment, variables, commands and aliases when they change,
+#          and restore them when Rex brings the pane back after a restart
 export def --env "nurx enable" [
     ...features: string@features
 ]: nothing -> nothing {
@@ -647,6 +1000,7 @@ export def --env "nurx enable" [
             "tint" => {
                 $env.config.hooks.pre_prompt = (hooks with $env.config.hooks.pre_prompt? tint {|| tint apply })
             }
+            "session" => { enable session }
         }
     }
 }

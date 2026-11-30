@@ -4,11 +4,12 @@ Each version of nurx has a section here, newest first. `nurx version` prints the
 
 Versions follow [semantic versioning](https://semver.org). Renaming or removing a command, flag, environment variable or file location breaks someone's `config.nu`, so it bumps the major version, or the minor version while nurx is at 0.x.
 
-## 0.2.1 - Unreleased
+## 0.3.0 - Unreleased
 
 ### Added
 
 - `nurx on --timeout` (`-t`) stops waiting for the hosts after a duration, and each host still running gets a `timed out` error.
+- `nurx enable session` saves a pane's folder, environment changes, variables, commands, aliases and module imports to `$nu.data-dir/nurx/sessions/<block>.nu`, and restores them after Rex brings the pane back: the folder and environment at the first prompt, the rest just before the first command.
 
 ### Fixed
 

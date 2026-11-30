@@ -1,11 +1,12 @@
 # nu-rex-integration
 
-Nushell commands and hooks for [Rex](https://www.superlogical.com/rex/docs), the terminal multiplexer. Rex keeps its sessions, tabs and panes behind a JSON API, which suits a shell that works on tables. With this module you can filter Rex's panes and events like any other table, pick from any nushell value in Rex's command palette, and run a closure on another Rex host. It also has four hooks, each off until you turn it on:
+Nushell commands and hooks for [Rex](https://www.superlogical.com/rex/docs), the terminal multiplexer. Rex keeps its sessions, tabs and panes behind a JSON API, which suits a shell that works on tables. With this module you can filter Rex's panes and events like any other table, pick from any nushell value in Rex's command palette, and run a closure on another Rex host. It also has five hooks, each off until you turn it on:
 
 - `status` reports each command's state to Rex, so a tab in the background shows a spinner while its command runs.
 - `last` keeps the last value nu displayed, and `nurx last` opens it in `explore` in a floating pane.
 - `layout` opens a project's tabs from `.nurx/layout.nuon` when you `cd` into the project.
 - `tint` turns the pane's background dark red in a `prod` folder.
+- `session` saves a pane's folder, environment, variables and commands, and brings them back when Rex restores the pane after a restart.
 
 It's one nushell file and a short Lua file for the picker, with no other dependencies. I've tested it with nushell 0.117.1 and Rex 0.1.0-preview.21, on macOS only.
 
@@ -15,7 +16,7 @@ Clone this repository. The examples here assume you cloned it to `~/src/nu-rex-i
 
 ```nushell
 use ~/src/nu-rex-integration/nurx.nu *
-nurx enable status last layout tint
+nurx enable status last layout tint session
 ```
 
 Name only the features you want in `nurx enable`. Without it, you get the commands and no hooks.
@@ -43,7 +44,7 @@ The flags are ordinary nushell flags, so `nurx panes --details` and `nurx panes 
 | `nurx last`         | Opens this pane's last displayed value in `explore`. `--full` (`-f`) covers the whole tab.                                                                                                                                                                                                                      |
 | `nurx layout allow` | Trusts the layout file in a folder, the current one if you don't name one.                                                                                                                                                                                                                                      |
 | `nurx layout open`  | Opens a folder's layout as a tab now, trusted or not.                                                                                                                                                                                                                                                           |
-| `nurx enable`       | Turns on the hooks for the features you name: `status`, `last`, `layout` or `tint`.                                                                                                                                                                                                                             |
+| `nurx enable`       | Turns on the hooks for the features you name: `status`, `last`, `layout`, `tint` or `session`.                                                                                                                                                                                                                  |
 | `nurx version`      | Returns the versions of nurx, nushell and the Rex server.                                                                                                                                                                                                                                                       |
 
 ```nushell
@@ -151,7 +152,7 @@ Some limits:
 
 ## Hooks
 
-`nurx enable` keeps the hooks you already have. It appends to `pre_execution`, `pre_prompt` and `env_change.PWD`, and tags each hook it adds with `nurx: <feature>`. Running it again replaces its own hooks instead of adding copies, so sourcing `config.nu` twice is safe.
+`nurx enable` keeps the hooks you already have. It appends to `pre_execution`, `pre_prompt` and `env_change.PWD`, except for one `session` hook that goes first in `pre_prompt`, and tags each hook it adds with `nurx: <feature>`. Running it again replaces its own hooks instead of adding copies, so sourcing `config.nu` twice is safe.
 
 `display_output` holds one hook, not a list, so `last` wraps the one you have. A closure stays a closure, a string stays a string, and no hook at all becomes `table`.
 
@@ -246,6 +247,79 @@ Before each prompt, the hook sends `OSC 11` with the matching color, or `OSC 111
 It uses OSC 11 instead of Rex's `set_theme` method, because `set_theme` doesn't take effect on a pane the Rex app is showing. OSC 11 is plain output, so a nu on a remote host with this hook should tint your local pane too. Nobody has tried that yet.
 
 Nushell has no exit hook, so leaving a tinted nu with `exit` keeps the tint. The parent shell resets it at its next prompt if it runs this hook too.
+
+### session
+
+When Rex brings a pane back after a restart, it keeps the pane's block ID but starts a fresh shell in it. Your variables, commands and `cd` are gone. With `session` on, nu saves what you changed in the pane whenever it changes. The next nu in that pane brings back the folder and environment at its first prompt, so the prompt shows them, and the variables and commands just before your first command runs. macOS Terminal does the same for zsh, keyed on `TERM_SESSION_ID`. I've checked that Rex 0.1.0-preview.25 keeps the block ID across a server restart.
+
+#### Turning it on
+
+Add `session` to `nurx enable` at the end of `config.nu`, after the code that sets up your own hooks:
+
+```nushell
+use ~/src/nu-rex-integration/nurx.nu *
+nurx enable status last layout tint session
+```
+
+New panes pick it up. In a pane that's already open, `exec nu` starts a nu with the new config in its place.
+
+Keep both lines in `config.nu` itself, not in a hook that loads modules on the first command. Loaded on the first command, the restore comes one command late: the folder and environment come back at the prompt after the first command, replacing what it changed, and the commands with the second. A `config.nu` that loads other modules on the first command is fine. The restored commands are made after those modules load, so a restored alias of one of their commands calls it, not an external of the same name.
+
+Importing nurx.nu and turning on its hooks adds about 7 ms to startup.
+
+nurx writes each pane's session to `$nu.data-dir/nurx/sessions/<block>.nu`, which is `~/Library/Application Support/nushell/nurx/sessions/` on macOS. It never writes to the folder you're in or to this repository. Its state while nu runs lives in `$env.NURX_SESSION`, a record that child processes don't inherit, and `$env.NURX_SESSION_OWNER`, which they do (see the end of this section).
+
+#### Trying it out
+
+A quick check without restarting Rex. `exec nu` replaces the shell with a fresh nu in the same pane, and it restores the session the way a Rex restart does:
+
+```nushell
+cd ~/src
+let x = 1
+def hi [] { "hi" }
+exec nu
+```
+
+The new nu prints `nurx restored this pane's folder and environment from <date>`, and its prompt is in `~/src`. Run `hi` and `$x`. Environment variables don't prove much this way, because `exec` passes them on to the new nu anyway.
+
+The full check restarts Rex, which ends every program running in it:
+
+1. In a new pane, run `cd ~/src`, `let x = 1`, `def hi [] { "hi" }` and `$env.FOO = "bar"`.
+2. Look at what nurx saved: `open --raw ($nu.data-dir | path join nurx sessions $"($env.REX_BLOCK | str replace 'block:' '').nu")`.
+3. Run `rex server stop`. Open the Rex app again if it doesn't reconnect by itself. It starts the server and brings back your sessions.
+4. In the restored pane, the prompt is in `~/src` and nurx says it restored the session. Run `hi`, `$x` and `$env.FOO`.
+
+`nu test.nu session` runs the automated tests. They use hidden sessions and a temporary data folder, so they leave your saved sessions alone.
+
+To start a pane over, delete its file, as in step 2, before Rex restarts. To stop saving sessions, take `session` out of `nurx enable`. Old files go to the trash after 30 days.
+
+#### What comes back
+
+| You ran                                      | The file has                                    |
+| -------------------------------------------- | ----------------------------------------------- |
+| `cd ~/src/api`                               | a `cd` back there, if the folder still exists   |
+| `$env.FOO = "bar"`, `hide-env TOKEN`         | `load-env {...}` and `hide-env -i ...`          |
+| `let rows = ...`, `mut n = 1`, `const c = 5` | the same lines, with the values as nuon         |
+| `def`, `def --env`, `alias`                  | their source, with a def's description above it |
+| `use tools.nu`, `use tools.nu [hello]`       | the same `use`, with the module's full path     |
+
+These don't come back:
+
+- Closures and plugin values such as dataframes, which `to nuon` can't write, and variables over 1 MB. The file lists them in `# not saved:` comments.
+- Changes to `$env.config`, overlays, externs, modules you typed at the prompt, `@example` attributes, and a parameter's completer, such as `string@branches`. `view source` leaves those last two out.
+- History, jobs and whatever program was running. Rex restores a program that reports itself with OSC 7577, such as Neovim, on its own.
+
+nu doesn't record whether a variable is `mut`, so nurx calls it `mut` when the command that made it said `mut`.
+
+#### How it decides what to save
+
+Only what your commands do is saved. Whatever `config.nu`, `-e` or your hooks make is setup, such as modules a hook loads on the first command or a prompt cache a `pre_prompt` hook keeps in `$env`. nu numbers commands and variables in the order it makes them, so nurx notes the counts in a hook that runs last in `pre_execution` and collects what's new in one that runs first in `pre_prompt`. That's why `nurx enable` goes after your own hooks. A failing `pre_prompt` hook of yours doesn't lose a command, because the collecting hook runs before it.
+
+With a thousand commands in scope, the hooks add about 1 ms to a plain command. A command that defines something adds about 25 ms, and one that starts with `use`, `hide`, `source` or `overlay` about 37 ms, because nurx lists the commands in scope again. These are medians from one session.
+
+The file holds your environment variables, secrets included. On macOS and Linux only you can read its folder. nurx never saves `OSC7577_TOKEN`, `REX_*`, `NURX_*` or the prompt variables. A file that doesn't parse becomes `<block>.failed.nu` and doesn't run. When nu starts, it moves the files of panes untouched for 30 days to the trash.
+
+A nu you start inside the pane's nu leaves the file alone. `$env.NURX_SESSION_OWNER` holds the process ID and block of the nu that owns it, and nested nus see it because it's a string.
 
 ## Versions
 

@@ -14,7 +14,7 @@ The tests need the `rex` CLI on your PATH and a running Rex server, and take abo
 
 Each test starts `nu -n --no-history` in a hidden Rex session, types commands into it with `rex send`, and checks what Rex recorded: status records, screen text, panes, tabs and the background color. No Rex window shows a hidden session, so the tests don't change anything on your screen. The runner kills a test's sessions when the test ends.
 
-The probe's cache and data folders point into a new temporary folder, so the tests leave your history, cache and trusted layouts alone. A passing run deletes that folder. A failed run keeps it and prints its path, so you can look at what the probe saved.
+The probe's cache and data folders point into a new temporary folder, so the tests leave your history, cache and trusted layouts alone. One exception: the session prune test moves an old test file to your Trash on every run, because nurx prunes with `rm --trash`. A passing run deletes that folder. A failed run keeps it and prints its path, so you can look at what the probe saved.
 
 The picker tests start a Rex server of their own with `rex server run`, on a socket in that temporary folder, and stop it afterwards. No Rex app connects to that server, so a question never appears on your screen, and Rex answers each one with "no app connected". Getting that answer means Rex accepted the items, because it checks them before it looks for an app. The test server loads `nurx.lua` from its own `init.lua`, the same way yours does.
 
@@ -32,6 +32,7 @@ Write a `def "test ..."` command in `test.nu` and add it to the table in `main`.
 - `probe run` types a command and waits for the next prompt.
 - `probe eval` runs an expression in the probe and returns its value.
 - `probe screen` returns a pane's text, and `probe status` returns its status records.
+- `probe session` returns a pane's saved session. The session tests start a second probe with the first one's `REX_BLOCK`, the way Rex starts a fresh shell in a pane it brings back.
 - `wait for` retries a closure until it returns something.
 - `with private server` runs a closure against a Rex server of its own.
 

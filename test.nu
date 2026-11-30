@@ -95,6 +95,17 @@ def "probe saved" [p: record]: nothing -> any {
     if ($file | path exists) { open --raw $file } else { null }
 }
 
+# Where nurx keeps the session of the pane with Rex block BLOCK.
+def "session path" [block: string, --suffix: string = ".nu"]: nothing -> path {
+    $env.NURX_TEST_DIR | path join data nushell nurx sessions $"($block | str replace 'block:' '')($suffix)"
+}
+
+# The saved session of the probe's pane, or of the pane BLOCK, as text, or null.
+def "probe session" [p: record, block?: string]: nothing -> any {
+    let file = (session path ($block | default $p.b))
+    if ($file | path exists) { open --raw $file } else { null }
+}
+
 # Call CHECK until it returns something other than null or false, and return that.
 def "wait for" [check: closure, --timeout: duration = 10sec]: nothing -> any {
     let deadline = (date now) + $timeout
@@ -431,6 +442,273 @@ def "test panes status events" [] {
     assert equal [$event.session_id $event.block_id] [$p.s $p.b]
 }
 
+# A pane's session comes back in a new nu that has the same REX_BLOCK, the way Rex starts a fresh
+# shell in a pane it brings back. The new nu inherits nothing from the first, so the environment,
+# variables, commands and folder can only come from the file. Saving the restored session again
+# gives the same file, so a second restart loses nothing.
+def "test session restores" [] {
+    let proj = ($env.NURX_TEST_DIR | path join session-proj)
+    mkdir $proj
+    [
+        "export def hello [] { 'hello from tools' }"
+        "export def sub [] { 'sub' }"
+        "export-env { $env.TOOLS_LOADED = true }"
+    ] | str join "\n" | save -f ($proj | path join tools.nu)
+    let setup = "$env.TO_HIDE = 1\nnurx enable session"
+    let a = (probe start $setup --vars {TEST_PROJ: $proj})
+    for cmd in [
+        'cd $env.TEST_PROJ'
+        '$env.FOO = "bar"'
+        'hide-env TO_HIDE'
+        'let l = {a: 1, b: [x y]}'
+        'mut m = 1'
+        '$m += 1'
+        'const c = 5'
+        'def --env greet [n: string] { $env.GREETED = $n; $"hi ($n)" }'
+        'alias hi = greet nu'
+        'use tools.nu hello'
+        'use tools.nu'
+        'let f = {|| 1 }'
+        '$env.OSC7577_TOKEN = "changed"'
+        '$env.NURX_STATUS_DONE_AFTER = 1sec'
+    ] { probe run $a $cmd }
+    let pwd = (probe eval $a '$env.PWD')
+    let saved = (probe session $a)
+    assert equal (ls -D -l (session path $a.b | path dirname) | get 0.mode) "rwx------" "only you can read the sessions folder"
+    assert str contains $saved "# not saved: $f, a closure"
+    for secret in [OSC7577_TOKEN NURX_ REX_] {
+        assert not ($saved | str contains $secret) $"the file holds ($secret)"
+    }
+    ^rex kill $a.s
+
+    let b = (probe start $setup --vars {REX_BLOCK: $a.b})
+    let screen = (probe screen $b)
+    assert str contains $screen "nurx restored this pane's folder and environment"
+    assert ($screen | lines | where $it != "" | last | str contains session-proj) "the first prompt is in the restored folder"
+    # The commands and variables come back with the first command.
+    probe run $b 'print first'
+    let restorable = ($saved | lines | where {|l| not ($l | str starts-with "# not saved:") })
+    assert equal (probe session $b $a.b | lines) $restorable "saving the restored session gives the same file"
+    probe run $b '$m += 1'
+    probe run $b 'greet x'
+    let got = (probe eval $b '{
+        pwd: $env.PWD
+        foo: $env.FOO
+        hidden: ("TO_HIDE" not-in $env)
+        l: $l
+        m: $m
+        c: $c
+        greeted: $env.GREETED
+        hi: (hi)
+        hello: (hello)
+        sub: (tools sub)
+        loaded: $env.TOOLS_LOADED
+        captured: ([1] | each {|_| $l.a } | first)
+        f: ("$f" in (scope variables | get name))
+    }')
+    assert equal $got {
+        pwd: $pwd
+        foo: bar
+        hidden: true
+        l: {a: 1, b: [x y]}
+        m: 3
+        c: 5
+        greeted: x
+        hi: "hi nu"
+        hello: "hello from tools"
+        sub: sub
+        loaded: true
+        captured: 1
+        f: false
+    }
+}
+
+# What hooks make is setup, as in a config that loads its modules on the first command or a
+# prompt that keeps a cache in $env, and only what the commands themselves make is saved.
+def "test session leaves out what hooks make" [] {
+    let tools = ($env.NURX_TEST_DIR | path join lazy-tools.nu)
+    "export def hello [] { 'hello' }" | save -f $tools
+    let setup = $"
+        $env.config.hooks.pre_execution = [
+            {|| $env.LAZY_RUNS = \($env.LAZY_RUNS? | default 0\) + 1 }
+            {condition: {|| $env.LAZY_RUNS == 1 }, code: \"use ($tools) hello; def lazydef [] {}; let lazyvar = 1; $env.LAZY_ENV = 1\"}
+        ]
+        $env.config.hooks.pre_prompt = [{|| $env.EACH_PROMPT = \(random int\) }]
+        nurx enable session
+    "
+    let p = (probe start $setup)
+    probe run $p 'let mine = (hello)'
+    probe run $p '$env.MINE = 1'
+    let saved = (probe session $p)
+    assert str contains $saved 'let mine = "hello"'
+    assert str contains $saved 'load-env {"MINE": 1}'
+    for setup_made in [lazy-tools lazydef lazyvar LAZY_ENV LAZY_RUNS EACH_PROMPT] {
+        assert not ($saved | str contains $setup_made) $"($setup_made) came from a hook, and was saved"
+    }
+}
+
+# A file that doesn't parse is renamed and never run. One that fails part way runs once. Either
+# way the other prompt hooks, here status, keep working from the next prompt on.
+def "test session bad file" [] {
+    let cases = [
+        [content failed];
+        ["def broken [ {\n" true]
+        ["let ok = 1\nerror make {msg: 'nurx-boom'}\n" false]
+    ]
+    for c in $cases {
+        let block = $"block:(random uuid)"
+        mkdir (session path $block | path dirname)
+        $c.content | save -f (session path $block)
+        let p = (probe start "nurx enable session status" --vars {REX_BLOCK: $block})
+        probe run $p 'print first'
+        if $c.failed {
+            assert str contains (probe screen $p) "couldn't restore this pane's commands and variables"
+            assert (session path $block --suffix .failed.nu | path exists) "the broken file is kept as .failed.nu"
+        }
+        let booms = (probe screen $p | split row "nurx-boom" | length)
+        probe run $p ''
+        probe run $p '^false'
+        assert equal (probe status $p | get state) [error] "status runs after the restore"
+        assert equal (probe screen $p | split row "nurx-boom" | length) $booms "the restore runs once"
+        if not $c.failed {
+            assert str contains (probe session $p $block) "let ok = 1" "what the restore made before it failed is kept"
+        }
+        ^rex kill $p.s
+    }
+}
+
+# A config that loads nurx from a hook on the first command still saves that command. The
+# folder and $env come back at the prompt after it, and the rest with the second command.
+def "test session enabled from a hook" [] {
+    let setup = "$env.config.hooks.pre_execution = [{condition: {|| ($env.NURX_SESSION? | describe) !~ '^record' }, code: 'nurx enable session; $env.AFTER_ENABLE = 1'}]"
+    let a = (probe start $setup)
+    probe run $a 'let first = 1; $env.FIRST = 1'
+    probe run $a 'let second = 2'
+    let saved = (probe session $a)
+    assert str contains $saved 'let first = 1'
+    # What the hook does after `nurx enable` counts as the first command's, as the README says.
+    assert str contains $saved 'load-env {"AFTER_ENABLE": 1, "FIRST": 1}'
+    assert str contains $saved 'let second = 2'
+    ^rex kill $a.s
+    let b = (probe start $setup --vars {REX_BLOCK: $a.b})
+    probe run $b 'let third = 3'
+    assert str contains (probe screen $b) "nurx restored this pane's folder and environment"
+    assert equal (probe eval $b '[$first $second $third $env.FIRST]') [1 2 3 1]
+}
+
+# The restored commands are made after the modules a hook loads on the first command, so a
+# restored command or alias that calls one of them works instead of calling an external.
+def "test session commands come after hooks" [] {
+    let tools = ($env.NURX_TEST_DIR | path join hooked-tools.nu)
+    "export def hello [] { 'hello from tools' }\nexport const GREETING = 'hi there'" | save -f $tools
+    let setup = $"
+        $env.config.hooks.pre_execution = [{condition: {|| \($env.LOADED? | default false\) == false }, code: \"use ($tools) [hello GREETING]; $env.LOADED = true\"}]
+        nurx enable session
+    "
+    let a = (probe start $setup)
+    probe run $a 'def callhello [] { hello }'
+    probe run $a 'alias hi = hello'
+    # $GREETING has to exist when nu parses the def, so this file only parses after the hook.
+    probe run $a 'def greet [] { $GREETING }'
+    ^rex kill $a.s
+    let b = (probe start $setup --vars {REX_BLOCK: $a.b})
+    assert equal (probe eval $b '[(callhello) (hi) (greet)]') ["hello from tools" "hello from tools" "hi there"]
+    assert not (probe screen $b | str contains "couldn't restore") "the file was checked before the hook loaded hello"
+}
+
+# Importing from a module nu already loaded makes no new commands, only new names for them. The
+# session keeps that import, and keeps it again after a restore.
+def "test session keeps an import of a loaded module" [] {
+    let tools = ($env.NURX_TEST_DIR | path join loaded-tools.nu)
+    "export def hello [] { 'hello again' }" | save -f $tools
+    let setup = $"use ($tools)\nnurx enable session"
+    let a = (probe start $setup)
+    probe run $a $"use ($tools) hello"
+    let saved = (probe session $a)
+    assert str contains $saved $"use ($tools | to nuon) [hello]"
+    ^rex kill $a.s
+    let b = (probe start $setup --vars {REX_BLOCK: $a.b})
+    probe run $b 'print first'
+    assert equal (probe eval $b 'hello') 'hello again'
+    assert equal (probe session $b $a.b) $saved "the restored import is saved again"
+}
+
+# Sourcing config.nu again replaces the hook lists. `nurx enable session` puts its hooks back and
+# keeps what the session had.
+def "test session enabled again" [] {
+    let p = (probe start 'nurx enable session')
+    probe run $p 'let early = 1'
+    probe run $p '$env.config.hooks.pre_prompt = []; $env.config.hooks.pre_execution = []'
+    probe run $p 'nurx enable session'
+    probe run $p 'let late = 2'
+    let saved = (probe session $p)
+    assert str contains $saved 'let early = 1'
+    assert str contains $saved 'let late = 2'
+}
+
+# One of your pre_prompt hooks failing skips the save at that prompt, and the next one saves it.
+def "test session survives a failing hook" [] {
+    let p = (probe start "$env.config.hooks.pre_prompt = [{|| if ($env.BREAK? | default false) { error make {msg: 'hook broke'} } }]\nnurx enable session")
+    probe run $p '$env.BREAK = true; let kept = 1'
+    probe run $p '$env.BREAK = false'
+    assert str contains (probe session $p) 'let kept = 1'
+}
+
+# A script or `nu -c` never prompts, so a session there would only make folders and prune.
+def "test session only in an interactive nu" [] {
+    let data = ($env.NURX_TEST_DIR | path join not-interactive)
+    let vars = {XDG_DATA_HOME: $data, REX_BLOCK: $"block:(random uuid)"}
+    let got = (with-env $vars { ^$nu.current-exe -n --no-history -c $"use ($MODULE) *; nurx enable session; $env.NURX_SESSION? | describe" })
+    assert equal ($got | str trim) nothing
+    assert not ($data | path exists) "it made the data folder"
+}
+
+# Starting a session moves the files of panes untouched for 30 days to the trash, and leaves
+# newer files and files nurx didn't name alone. The old file lands in your Trash.
+def "test session prune" [] {
+    let dir = (session path "block:x" | path dirname)
+    mkdir $dir
+    let old = ($dir | path join $"(random uuid).nu")
+    let recent = ($dir | path join $"(random uuid).nu")
+    let other = ($dir | path join "notes.nu")
+    for f in [$old $recent $other] { "# prune test\n" | save -f $f }
+    ^touch -t 202001010000 $old $other
+    let p = (probe start 'nurx enable session')
+    assert not ($old | path exists) "an old session file stays"
+    assert ($recent | path exists) "a recent session file is gone"
+    assert ($other | path exists) "a file nurx didn't name is gone"
+}
+
+# A prompt where nothing changed leaves the file alone, even though nu, nurx and your own prompt
+# hooks update variables at every prompt.
+def "test session idle prompt keeps the file" [] {
+    let setup = "$env.config.hooks.pre_prompt = [{|| $env.EACH_PROMPT = (random int) }]\nnurx enable session status\n$env.NURX_STATUS_DONE_AFTER = 1sec"
+    let p = (probe start $setup)
+    probe run $p '$env.X = 1'
+    let before = (ls (session path $p.b) | get 0.modified)
+    probe run $p ''
+    probe run $p 'ls | length'
+    probe run $p 'sleep 1100ms'
+    probe run $p '^false'
+    assert equal (ls (session path $p.b) | get 0.modified) $before
+}
+
+# A nu started inside the pane's nu shares its REX_BLOCK, and must leave the pane's file alone.
+def "test session in a nested nu" [] {
+    let p = (probe start 'nurx enable session')
+    probe run $p 'def outer [] {}'
+    let before = (probe session $p)
+    probe run $p $"^$nu.current-exe -n --no-history -e '$env.PROMPT_COMMAND_RIGHT = \"\"; use ($MODULE) *; nurx enable session'"
+    probe run $p 'def inner [] {}'
+    probe run $p ''
+    assert equal (probe session $p) $before "the nested nu changed the pane's file"
+    probe run $p 'exit'
+    probe run $p 'def after [] {}'
+    let saved = (probe session $p)
+    assert str contains $saved 'def after'
+    assert not ($saved | str contains 'inner') "the inner nu's command was saved"
+}
+
 # The hosts the nurx on tests run on: this server, and the comma-separated host labels in
 # NURX_TEST_HOSTS, such as `windows`.
 def "on hosts" []: nothing -> list<string> {
@@ -515,6 +793,18 @@ def main [filter: string = ""] {
         [layout {|| test layout }]
         [tint {|| test tint }]
         ["panes status events" {|| test panes status events }]
+        ["session restores" {|| test session restores }]
+        ["session leaves out what hooks make" {|| test session leaves out what hooks make }]
+        ["session bad file" {|| test session bad file }]
+        ["session enabled from a hook" {|| test session enabled from a hook }]
+        ["session commands come after hooks" {|| test session commands come after hooks }]
+        ["session keeps an import of a loaded module" {|| test session keeps an import of a loaded module }]
+        ["session enabled again" {|| test session enabled again }]
+        ["session survives a failing hook" {|| test session survives a failing hook }]
+        ["session prune" {|| test session prune }]
+        ["session only in an interactive nu" {|| test session only in an interactive nu }]
+        ["session idle prompt keeps the file" {|| test session idle prompt keeps the file }]
+        ["session in a nested nu" {|| test session in a nested nu }]
         ["nurx on" {|| test nurx on }]
         ["nurx on carries any text" {|| test nurx on carries any text }]
         ["nurx on gives externals no input" {|| test nurx on gives externals no input }]
