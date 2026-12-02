@@ -32,7 +32,7 @@ Write a `def "test ..."` command in `test.nu` and add it to the table in `main`.
 - `probe run` types a command and waits for the next prompt.
 - `probe eval` runs an expression in the probe and returns its value.
 - `probe screen` returns a pane's text, and `probe status` returns its status records.
-- `probe session` returns a pane's saved session. The session tests start a second probe with the first one's `REX_BLOCK`, the way Rex starts a fresh shell in a pane it brings back.
+- `probe session` returns a pane's saved session. The session tests start a second probe with the first one's `REX_BLOCK`, the way Rex starts a fresh shell in a pane it brings back. `session from before restart` first makes the file older than the Rex server, which is how a restart looks to nurx. Without it, the second probe starts over, as a new nu does in a pane Rex didn't restart.
 - `wait for` retries a closure until it returns something.
 - `with private server` runs a closure against a Rex server of its own.
 

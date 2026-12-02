@@ -9,7 +9,7 @@
 # them. The picker, `VALUE | nurx`, also needs nurx.lua loaded from Rex's init.lua.
 
 # This module's version. CHANGELOG.md has a section for each one, and test.nu checks they match.
-const VERSION = "0.3.0"
+const VERSION = "0.3.1"
 
 const TERMINAL = "com.superlogical.terminal"
 const FEATURES = [status last layout tint session]
@@ -592,8 +592,8 @@ def "tint apply" []: nothing -> nothing {
 # Session ----------------------------------------------------------------------------------------
 #
 # Rex keeps a pane's block ID when it brings the pane back after a restart, and starts a fresh
-# shell in it. The first nu in a pane saves what its commands changed to a file named after that
-# ID, and the next nu in the same pane restores it at its first prompt.
+# shell in it. nu saves what its commands changed to a file named after that ID, and the first nu
+# in the pane after Rex restarts restores it at its first prompt.
 
 # A variable whose value takes more memory than this isn't saved, so a big table doesn't slow
 # down every prompt. The file names the ones it left out.
@@ -633,6 +633,29 @@ def "session prune" [dir: path]: nothing -> nothing {
     | where {|f| $f.type == file and ($f.name | path basename) =~ $SESSION_NAMES and $f.modified < ((date now) - $SESSION_KEEP) }
     | each {|f| try { rm --trash $f.name } }
     | ignore
+}
+
+# When the Rex server this pane runs in started, or null if that can't be found. A server makes
+# its Unix socket as it starts, so the socket's modified time says when, and reading it takes
+# microseconds where asking the server takes about 20 ms.
+def "server started" []: nothing -> any {
+    let url = ($env.REX_SERVER? | default "")
+    if ($url | str starts-with "unix://") {
+        let socket = ($url | str replace -r '^unix://' '' | url decode)
+        let made = (try { ls -D $socket | get 0.modified } catch { null })
+        if $made != null { return $made }
+    }
+    try { api server.status | get started_at | into datetime } catch { null }
+}
+
+# Whether FILE holds a session to restore. A file saved before this Rex server started belongs to
+# a pane Rex brought back after a restart. A newer one was saved by an earlier nu in a pane that
+# stayed open, such as a nu you left with `exit`, so a nu started there now begins where you
+# started it and saves over the file. If the server's start can't be found, nurx restores nothing.
+def "session restorable" [file: path]: nothing -> bool {
+    if not ($file | path exists) { return false }
+    let started = (server started)
+    $started != null and (ls -D $file | get 0.modified) < $started
 }
 
 # Whether another nu in this pane already keeps its session, so this one was started from it.
@@ -882,7 +905,7 @@ def --env "session init" []: nothing -> nothing {
     session prune $dir
     let file = (session file)
     let line = (commandline)
-    let restore = if ($file | path exists) { $file } else { null }
+    let restore = if (session restorable $file) { $file } else { null }
     $env.NURX_SESSION = {
         file: $file
         restore: $restore
@@ -903,9 +926,10 @@ def --env "session init" []: nothing -> nothing {
     }
 }
 
-# Keep this pane's session: restore the saved one, if there is one, its folder and $env at the
-# first prompt and the rest with the first command, then save it whenever it changes. A nu started from this one leaves the pane's file alone. Running it
-# again, as after sourcing config.nu, puts the hooks back and keeps the session.
+# Keep this pane's session: restore the one saved before Rex restarted, if there is one, its
+# folder and $env at the first prompt and the rest with the first command, then save it whenever
+# it changes. A nu started from this one leaves the pane's file alone. Running it again, as after
+# sourcing config.nu, puts the hooks back and keeps the session.
 def --env "enable session" []: nothing -> nothing {
     if not $nu.is-interactive or ($env.REX_BLOCK? | is-empty) or (session nested) { return }
     if ($env.NURX_SESSION? | describe) !~ '^record' { session init }

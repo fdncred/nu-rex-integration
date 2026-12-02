@@ -250,7 +250,9 @@ Nushell has no exit hook, so leaving a tinted nu with `exit` keeps the tint. The
 
 ### session
 
-When Rex brings a pane back after a restart, it keeps the pane's block ID but starts a fresh shell in it. Your variables, commands and `cd` are gone. With `session` on, nu saves what you changed in the pane whenever it changes. The next nu in that pane brings back the folder and environment at its first prompt, so the prompt shows them, and the variables and commands just before your first command runs. macOS Terminal does the same for zsh, keyed on `TERM_SESSION_ID`. I've checked that Rex 0.1.0-preview.25 keeps the block ID across a server restart.
+When Rex brings a pane back after a restart, it keeps the pane's block ID but starts a fresh shell in it. Your variables, commands and `cd` are gone. With `session` on, nu saves what you changed in the pane whenever it changes. The first nu in that pane after the restart brings back the folder and environment at its first prompt, so the prompt shows them, and the variables and commands just before your first command runs. macOS Terminal does the same for zsh, keyed on `TERM_SESSION_ID`. I've checked that Rex 0.1.0-preview.25 keeps the block ID across a server restart.
+
+A nu you start in a pane Rex didn't restart, such as after leaving the last one with `exit`, starts where you started it, and its session replaces the old one in the file. nurx tells the two apart by the file's age. A file saved before the Rex server started comes from a pane Rex brought back.
 
 #### Turning it on
 
@@ -271,12 +273,14 @@ nurx writes each pane's session to `$nu.data-dir/nurx/sessions/<block>.nu`, whic
 
 #### Trying it out
 
-A quick check without restarting Rex. `exec nu` replaces the shell with a fresh nu in the same pane, and it restores the session the way a Rex restart does:
+A quick check without restarting Rex. `touch` makes the pane's file older than the server, the way a restart leaves it. `exec nu` then replaces the shell with a fresh nu in the same pane, which restores the session as if Rex had restarted:
 
 ```nushell
 cd ~/src
 let x = 1
 def hi [] { "hi" }
+let started = (rex api call server.status | from json | get started_at | into datetime)
+touch -m -t ($started - 1min) ($nu.data-dir | path join nurx sessions $"($env.REX_BLOCK | str replace 'block:' '').nu")
 exec nu
 ```
 
@@ -291,7 +295,7 @@ The full check restarts Rex, which ends every program running in it:
 
 `nu test.nu session` runs the automated tests. They use hidden sessions and a temporary data folder, so they leave your saved sessions alone.
 
-To start a pane over, delete its file, as in step 2, before Rex restarts. To stop saving sessions, take `session` out of `nurx enable`. Old files go to the trash after 30 days.
+To start a pane over, leave nu and start it again, or run `exec nu`. Before Rex restarts, deleting the pane's file, as in step 2, does the same. To stop saving sessions, take `session` out of `nurx enable`. Old files go to the trash after 30 days.
 
 #### What comes back
 

@@ -8,7 +8,7 @@ Most tests read Rex's state from the server in hidden sessions, which no Rex win
 - the session picker's mark for a session with a finished command
 - whether an `error` record marks the tab
 - the tint over ssh, which needs nurx loaded in the remote nu
-- a session restored by a real Rex restart. The tests start a second nu with the first one's `REX_BLOCK`, which is what Rex does, but no test restarts Rex
+- a session restored by a real Rex restart. The tests start a second nu with the first one's `REX_BLOCK`, which is what Rex does, and make the file older than the server, which is how nurx detects a restart, but no test restarts Rex
 
 The screenshots in the README come from the Rex app, and Ctrl-C closed both palettes. Nobody has picked an item through one yet.
 
