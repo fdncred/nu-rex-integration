@@ -106,6 +106,14 @@ def "probe session" [p: record, block?: string]: nothing -> any {
     if ($file | path exists) { open --raw $file } else { null }
 }
 
+# Make the saved session of the pane BLOCK older than the Rex server, which is how a pane Rex
+# brought back after a restart looks to nurx. A minute before the server started is still newer
+# than the 30 days after which nurx prunes a file, unless the server has run that long.
+def "session from before restart" [block: string]: nothing -> nothing {
+    let started = (^rex api call server.status | from json | get started_at | into datetime)
+    touch -m -c -t ($started - 1min) (session path $block)
+}
+
 # Call CHECK until it returns something other than null or false, and return that.
 def "wait for" [check: closure, --timeout: duration = 10sec]: nothing -> any {
     let deadline = (date now) + $timeout
@@ -442,10 +450,11 @@ def "test panes status events" [] {
     assert equal [$event.session_id $event.block_id] [$p.s $p.b]
 }
 
-# A pane's session comes back in a new nu that has the same REX_BLOCK, the way Rex starts a fresh
-# shell in a pane it brings back. The new nu inherits nothing from the first, so the environment,
-# variables, commands and folder can only come from the file. Saving the restored session again
-# gives the same file, so a second restart loses nothing.
+# A pane's session comes back in a new nu that has the same REX_BLOCK and a file from before the
+# server started, the way Rex starts a fresh shell in a pane it brings back. The new nu inherits
+# nothing from the first, so the environment, variables, commands and folder can only come from
+# the file. Saving the restored session again gives the same file, so a second restart loses
+# nothing.
 def "test session restores" [] {
     let proj = ($env.NURX_TEST_DIR | path join session-proj)
     mkdir $proj
@@ -480,6 +489,7 @@ def "test session restores" [] {
         assert not ($saved | str contains $secret) $"the file holds ($secret)"
     }
     ^rex kill $a.s
+    session from before restart $a.b
 
     let b = (probe start $setup --vars {REX_BLOCK: $a.b})
     let screen = (probe screen $b)
@@ -523,6 +533,24 @@ def "test session restores" [] {
     }
 }
 
+# A pane Rex didn't restart can get a new nu, as when you leave one with `exit` and start another.
+# The new nu starts in its own folder without the old one's commands, and saves over the file.
+def "test session not restored without a restart" [] {
+    let a = (probe start 'nurx enable session')
+    let start = (probe eval $a '$env.PWD')
+    probe run $a $"cd ($env.NURX_TEST_DIR | to nuon)"
+    probe run $a 'def old [] {}'
+    assert str contains (probe session $a) 'def old'
+    ^rex kill $a.s
+
+    let b = (probe start 'nurx enable session' --vars {REX_BLOCK: $a.b})
+    assert not (probe screen $b | str contains "nurx restored") "a nu in a pane Rex didn't restart restored it"
+    assert equal (probe eval $b '[$env.PWD ("old" in (scope commands | get name))]') [$start false]
+    let saved = (probe session $b $a.b)
+    assert not ($saved | str contains 'def old') "the old nu's command is still in the file"
+    assert str contains $saved $"cd ($start | to nuon)"
+}
+
 # What hooks make is setup, as in a config that loads its modules on the first command or a
 # prompt that keeps a cache in $env, and only what the commands themselves make is saved.
 def "test session leaves out what hooks make" [] {
@@ -559,6 +587,7 @@ def "test session bad file" [] {
         let block = $"block:(random uuid)"
         mkdir (session path $block | path dirname)
         $c.content | save -f (session path $block)
+        session from before restart $block
         let p = (probe start "nurx enable session status" --vars {REX_BLOCK: $block})
         probe run $p 'print first'
         if $c.failed {
@@ -590,6 +619,7 @@ def "test session enabled from a hook" [] {
     assert str contains $saved 'load-env {"AFTER_ENABLE": 1, "FIRST": 1}'
     assert str contains $saved 'let second = 2'
     ^rex kill $a.s
+    session from before restart $a.b
     let b = (probe start $setup --vars {REX_BLOCK: $a.b})
     probe run $b 'let third = 3'
     assert str contains (probe screen $b) "nurx restored this pane's folder and environment"
@@ -611,6 +641,7 @@ def "test session commands come after hooks" [] {
     # $GREETING has to exist when nu parses the def, so this file only parses after the hook.
     probe run $a 'def greet [] { $GREETING }'
     ^rex kill $a.s
+    session from before restart $a.b
     let b = (probe start $setup --vars {REX_BLOCK: $a.b})
     assert equal (probe eval $b '[(callhello) (hi) (greet)]') ["hello from tools" "hello from tools" "hi there"]
     assert not (probe screen $b | str contains "couldn't restore") "the file was checked before the hook loaded hello"
@@ -627,6 +658,7 @@ def "test session keeps an import of a loaded module" [] {
     let saved = (probe session $a)
     assert str contains $saved $"use ($tools | to nuon) [hello]"
     ^rex kill $a.s
+    session from before restart $a.b
     let b = (probe start $setup --vars {REX_BLOCK: $a.b})
     probe run $b 'print first'
     assert equal (probe eval $b 'hello') 'hello again'
@@ -794,6 +826,7 @@ def main [filter: string = ""] {
         [tint {|| test tint }]
         ["panes status events" {|| test panes status events }]
         ["session restores" {|| test session restores }]
+        ["session not restored without a restart" {|| test session not restored without a restart }]
         ["session leaves out what hooks make" {|| test session leaves out what hooks make }]
         ["session bad file" {|| test session bad file }]
         ["session enabled from a hook" {|| test session enabled from a hook }]

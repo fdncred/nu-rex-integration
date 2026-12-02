@@ -4,6 +4,12 @@ Each version of nurx has a section here, newest first. `nurx version` prints the
 
 Versions follow [semantic versioning](https://semver.org). Renaming or removing a command, flag, environment variable or file location breaks someone's `config.nu`, so it bumps the major version, or the minor version while nurx is at 0.x.
 
+## 0.3.1 - 2026-12-02
+
+### Fixed
+
+- `nurx enable session` restores a pane's session only after Rex restarts. A nu started in a pane Rex kept open, such as after leaving the last one with `exit`, used to go to the folder the last nu ended in and bring back its variables and commands. It now starts where you started it, and its session replaces the old one.
+
 ## 0.3.0 - 2026-11-30
 
 ### Added
